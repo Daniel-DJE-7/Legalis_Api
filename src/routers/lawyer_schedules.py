@@ -1,7 +1,7 @@
 
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
-from typing import List
+from typing import List, Optional
 
 import holidays
 
@@ -26,6 +26,9 @@ from src.shemas.relationship import (
     LawyerAvailabilityResponse,
     AvailableTimeSlot
 )
+
+from src.dependencies import get_current_user
+from src.models.user import UsersModel, AccountTypeEnum
 
 
 router = APIRouter(prefix="/lawyer-schedules", tags=["Lawyer Schedules"])
@@ -254,22 +257,66 @@ def delete_lawyer_schedule(id_schedule: int, db: Session = Depends(get_db)):
 # GET: DISPONIBILIDAD REAL DEL ABOGADO
 # =====================================================
 
+# =====================================================
+# GET: DISPONIBILIDAD REAL DEL ABOGADO
+# =====================================================
+
 @router.get("/availability/{id_lawyer}", response_model=LawyerAvailabilityResponse)
-def get_lawyer_availability(id_lawyer: int, target_date: date, db: Session = Depends(get_db)):
+def get_lawyer_availability(id_lawyer: int, target_date: date, 
+                            exclude_appointment_id: Optional[int] = None, db: Session = Depends(get_db),
+                            current_user: UsersModel = Depends(get_current_user)):
 
     # 1. Verificar que el abogado exista
+
     get_lawyer_or_404(id_lawyer, db)
 
-    # 2. Obtener la fecha y hora actual en Colombia
+    # 2. Validar la cita que se está reagendando
+
+    if exclude_appointment_id is not None:
+
+        appointment_db = db.get(
+            AppointmentModel,
+            exclude_appointment_id
+        )
+
+        if not appointment_db:
+
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="La cita no existe"
+            )
+
+        if (
+            current_user.account_type != AccountTypeEnum.CLIENT
+            or appointment_db.id_client != current_user.id
+            or appointment_db.id_lawyer != id_lawyer
+        ):
+
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="No tienes permiso para reagendar esta cita"
+            )
+
+        if appointment_db.appointment_status not in {
+            AppointmentStatus.PENDING,
+            AppointmentStatus.CONFIRMED
+        }:
+
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Esta cita no se puede reagendar"
+            )
+
+    # 3. Obtener fecha y hora actual en Colombia
+
     now_local = datetime.now(BOGOTA_TZ)
 
-    # 3. Comprobar si la fecha ya pasó
-    if target_date < now_local.date():
+    # 4. Comprobar festivos colombianos
 
-        return empty_availability(id_lawyer=id_lawyer, target_date=target_date)
-
-    # 4. Comprobar si es festivo colombiano
-    colombian_holidays = holidays.country_holidays("CO", years=target_date.year)
+    colombian_holidays = holidays.country_holidays(
+        "CO",
+        years=target_date.year
+    )
 
     holiday_name = colombian_holidays.get(target_date)
 
@@ -282,81 +329,122 @@ def get_lawyer_availability(id_lawyer: int, target_date: date, db: Session = Dep
             holiday_name=str(holiday_name)
         )
 
+    # 5. Comprobar si la fecha ya pasó
+
+    if target_date < now_local.date():
+
+        return empty_availability(
+            id_lawyer=id_lawyer,
+            target_date=target_date
+        )
+
     # 6. Identificar el día de la semana
+
     weekday = target_date.weekday()
 
-    # 7. Buscar el horario habitual de ese día
+    # 7. Buscar el horario habitual
+
     schedule = db.exec(
         select(LawyerScheduleModel).where(
-            LawyerScheduleModel.id_lawyer
-            == id_lawyer,
-            LawyerScheduleModel.weekday
-            == weekday,
+            LawyerScheduleModel.id_lawyer == id_lawyer,
+            LawyerScheduleModel.weekday == weekday,
             LawyerScheduleModel.is_active == True
         )
     ).first()
 
     if not schedule:
 
-        return empty_availability(id_lawyer=id_lawyer, target_date=target_date)
+        return empty_availability(
+            id_lawyer=id_lawyer,
+            target_date=target_date
+        )
 
-    # 8. Obtener las horas activadas para ese día
+    # 8. Obtener las horas configuradas
+
     schedule_hours = db.exec(
-        select(LawyerScheduleHourModel).where(
+        select(LawyerScheduleHourModel)
+        .where(
             LawyerScheduleHourModel.id_schedule
             == schedule.id_schedule
-        ).order_by(LawyerScheduleHourModel.start_time)
+        )
+        .order_by(
+            LawyerScheduleHourModel.start_time
+        )
     ).all()
 
     if not schedule_hours:
 
-        return empty_availability(id_lawyer=id_lawyer, target_date=target_date)
+        return empty_availability(
+            id_lawyer=id_lawyer,
+            target_date=target_date
+        )
 
-    # 9. Calcular el inicio y final del día en UTC
+    # 9. Calcular inicio y final del día
+
     local_day_start = datetime.combine(
-        target_date, time.min, tzinfo=BOGOTA_TZ)
+        target_date,
+        time.min,
+        tzinfo=BOGOTA_TZ
+    )
 
     local_day_end = local_day_start + timedelta(days=1)
 
-    utc_day_start = local_day_start.astimezone(timezone.utc)
+    utc_day_start = local_day_start.astimezone(
+        timezone.utc
+    )
 
-    utc_day_end = local_day_end.astimezone(timezone.utc)
+    utc_day_end = local_day_end.astimezone(
+        timezone.utc
+    )
 
     # 10. Consultar citas que ocupan tiempo
-    appointments = db.exec(
-        select(AppointmentModel).where(
-            AppointmentModel.id_lawyer == id_lawyer,
-            AppointmentModel.appointment_status.in_([
-                AppointmentStatus.PENDING,
-                AppointmentStatus.CONFIRMED
-            ]),
-            AppointmentModel.start_time < utc_day_end,
-            AppointmentModel.final_hour > utc_day_start
-        )
-    ).all()
 
-    # 11. Generar los bloques disponibles
+    statement = select(AppointmentModel).where(
+        AppointmentModel.id_lawyer == id_lawyer,
+
+        AppointmentModel.appointment_status.in_([
+            AppointmentStatus.PENDING,
+            AppointmentStatus.CONFIRMED
+        ]),
+
+        AppointmentModel.start_time < utc_day_end,
+
+        AppointmentModel.final_hour > utc_day_start
+    )
+
+    # Excluir únicamente la cita que se está reagendando
+
+    if exclude_appointment_id is not None:
+
+        statement = statement.where(
+            AppointmentModel.id_appointment
+            != exclude_appointment_id
+        )
+
+    appointments = db.exec(statement).all()
+
+    # 11. Generar bloques disponibles
+
     available_slots = []
 
     for schedule_hour in schedule_hours:
 
-        # Crear la fecha y hora local
         slot_start_local = datetime.combine(
             target_date,
             schedule_hour.start_time,
             tzinfo=BOGOTA_TZ
         )
 
-        # Cada bloque dura exactamente una hora
         slot_end_local = (
             slot_start_local + timedelta(hours=1)
         )
 
-        # No mostrar horas que ya pasaron
+        # Excluir horas pasadas
+
         if slot_start_local <= now_local:
+
             continue
 
-        # Convertir a UTC
         slot_start_utc = slot_start_local.astimezone(
             timezone.utc
         )
@@ -365,18 +453,23 @@ def get_lawyer_availability(id_lawyer: int, target_date: date, db: Session = Dep
             timezone.utc
         )
 
-        # 12. Comprobar si existe una cita que
-        # se cruce con este bloque
+        # 12. Comprobar cruces con otras citas
+
         overlaps_appointment = any(
+
             normalize_utc(appointment.start_time)
             < slot_end_utc
+
             and
+
             normalize_utc(appointment.final_hour)
             > slot_start_utc
+
             for appointment in appointments
         )
 
-        # 13. Agregar el bloque si está libre
+        # 13. Agregar el bloque si está disponible
+
         if not overlaps_appointment:
 
             available_slots.append(
@@ -387,9 +480,13 @@ def get_lawyer_availability(id_lawyer: int, target_date: date, db: Session = Dep
             )
 
     # 14. Ordenar las horas disponibles
-    available_slots.sort(key=lambda slot: slot.start_time)
 
-    # 15. Devolver la disponibilidad
+    available_slots.sort(
+        key=lambda slot: slot.start_time
+    )
+
+    # 15. Devolver disponibilidad
+
     return LawyerAvailabilityResponse(
         id_lawyer=id_lawyer,
         date=target_date,
@@ -397,3 +494,45 @@ def get_lawyer_availability(id_lawyer: int, target_date: date, db: Session = Dep
         holiday_name=None,
         available_slots=available_slots
     )
+    
+    
+    # =====================================================
+# GET: FESTIVOS COLOMBIANOS POR MES
+# =====================================================
+
+@router.get("/holidays/{year}/{month}")
+def get_colombian_holidays(
+    year: int,
+    month: int,
+    current_user: UsersModel = Depends(get_current_user)
+):
+
+    if not 1 <= month <= 12:
+
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="El mes debe estar entre 1 y 12"
+        )
+
+    if not 1900 <= year <= 2100:
+
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Año no válido"
+        )
+
+    colombian_holidays = holidays.country_holidays(
+        "CO",
+        years=year,
+        language="es"
+    )
+
+    return [
+        {
+            "date": holiday_date.isoformat(),
+            "name": holiday_name
+        }
+        for holiday_date, holiday_name
+        in sorted(colombian_holidays.items())
+        if holiday_date.month == month
+    ]

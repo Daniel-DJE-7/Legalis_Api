@@ -773,16 +773,44 @@ def update_appointment(
         )
 
     # Impedir modificaciones mientras existe un pago pendiente
+    # Validar modificaciones cuando existe un pago pendiente
 
     if pending_payment and booking_changed:
 
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=(
-                "Debes resolver el pago pendiente "
-                "antes de modificar la reserva"
+        if (
+            pending_payment.payment_status
+            == PaymentStatusEnum.PENDING_IN_PERSON_PAYMENT
+        ):
+
+            # Permitir reagendar conservando la duración
+            # y la modalidad originales.
+
+            if (
+                new_duration != appointment_db.duration_hours
+                or update_data.get(
+                    "modality",
+                    appointment_db.modality
+                ) != appointment_db.modality
+            ):
+
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        "Puedes reagendar la cita, pero no modificar "
+                        "su duración o modalidad mientras tenga "
+                        "un pago presencial pendiente"
+                    )
+                )
+
+        else:
+
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "Debes resolver el pago pendiente "
+                    "antes de modificar la reserva"
+                )
             )
-        )
 
     # 7. Validar cambios de duración en citas pagadas
 
