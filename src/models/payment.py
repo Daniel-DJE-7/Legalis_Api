@@ -1,4 +1,3 @@
-
 from typing import Optional
 from datetime import datetime
 from enum import Enum
@@ -19,10 +18,12 @@ class PaymentStatusEnum(str, Enum):
     REIMBURSED = "pago reembolsado"
     PENDING_IN_PERSON_PAYMENT = "pendiente de pago presencial"
     PROCESSING = "procesando pago"
+    CANCELLED = "pago cancelado"
     NONE = "none"
 
 
 class Payment(SQLModel):
+
     payment_method: MethodPaymentEnum = Field(
         description="Método de pago"
     )
@@ -52,7 +53,6 @@ class Payment(SQLModel):
         description="Estado del pago"
     )
 
-    # ID de la cita asociada al pago
     appointment_id: Optional[int] = Field(
         default=None,
         foreign_key="appointments.id_appointment"
@@ -60,6 +60,7 @@ class Payment(SQLModel):
 
 
 class PaymentModel(Payment, table=True):
+
     __tablename__ = "payments"
 
     id_payment: Optional[int] = Field(
@@ -67,7 +68,6 @@ class PaymentModel(Payment, table=True):
         primary_key=True
     )
 
-    # Muchos pagos pueden pertenecer a una cita
-    appointment: Optional["AppointmentModel"] = Relationship( back_populates="payments")#type:ignore
-
-    
+    appointment: Optional["AppointmentModel"] = Relationship(
+        back_populates="payments"
+    )  # type: ignore

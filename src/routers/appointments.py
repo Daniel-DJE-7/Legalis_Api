@@ -21,7 +21,8 @@ from src.models.appointment import (
 )
 from src.models.payment import (
     PaymentModel,
-    PaymentStatusEnum
+    PaymentStatusEnum,
+    MethodPaymentEnum
 )
 from src.models.user import UsersModel, AccountTypeEnum
 from src.models.client import ClientModel
@@ -173,6 +174,79 @@ def get_total_paid(
     ).all()
 
     return sum(int(payment.amount) for payment in payments)
+
+
+
+# ==========================================
+# GESTIONAR PAGOS AL CANCELAR UNA CITA
+# ==========================================
+
+def cancel_appointment_payments(
+    db: Session,
+    appointment_id: int
+):
+
+    payments = db.exec(
+        select(PaymentModel)
+        .where(
+            PaymentModel.appointment_id == appointment_id
+        )
+        .with_for_update()
+    ).all()
+
+    # Estados que requieren gestión con la pasarela
+    # de pagos antes de cancelar la cita.
+
+    blocked_statuses = {
+        PaymentStatusEnum.APPROVED,
+        PaymentStatusEnum.PENDING,
+        PaymentStatusEnum.PROCESSING
+    }
+
+    # 1. Validar todos los pagos antes de modificarlos.
+
+    for payment in payments:
+
+        if payment.payment_status in blocked_statuses:
+
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "La cita tiene un pago aprobado, pendiente "
+                    "o en proceso que debe gestionarse antes "
+                    "de realizar la cancelación"
+                )
+            )
+
+        if (
+            payment.payment_status ==
+            PaymentStatusEnum.PENDING_IN_PERSON_PAYMENT
+            and payment.payment_method != MethodPaymentEnum.CASH
+        ):
+
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="El estado del pago no es válido"
+            )
+
+    # 2. Cancelar los pagos presenciales pendientes.
+
+    for payment in payments:
+
+        if (
+            payment.payment_method == MethodPaymentEnum.CASH
+            and payment.payment_status ==
+            PaymentStatusEnum.PENDING_IN_PERSON_PAYMENT
+        ):
+
+            payment.payment_status = (
+                PaymentStatusEnum.CANCELLED
+            )
+
+            db.add(payment)
+
+    # No realizar commit aquí.
+    # La cita y sus pagos se guardan juntos.
 
 
 def validate_appointment_schedule(
@@ -937,7 +1011,18 @@ def update_appointment(
 
     try:
 
+        # Gestionar pagos asociados cuando se cancela la cita.
+
+        if new_status == AppointmentStatus.CANCELLED:
+
+            cancel_appointment_payments(
+                db=db,
+                appointment_id=appointment_id
+            )
+
         db.add(appointment_db)
+
+        # Guardar la cita y sus pagos en una misma transacción.
 
         db.commit()
 
