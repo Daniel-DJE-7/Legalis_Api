@@ -17,7 +17,8 @@ from src.dependencies import (
 
 from src.models.appointment import (
     AppointmentModel,
-    AppointmentStatus
+    AppointmentStatus,
+    AppointmentModalityEnum
 )
 from src.models.payment import (
     PaymentModel,
@@ -160,7 +161,8 @@ def validate_hourly_rate(lawyer: LawyersModel) -> int:
 def get_total_paid(
     db: Session,
     appointment_id: int
-) -> int:
+) -> float:
+
     """
     Suma únicamente los pagos aprobados
     que todavía no han sido reembolsados.
@@ -169,12 +171,97 @@ def get_total_paid(
     payments = db.exec(
         select(PaymentModel).where(
             PaymentModel.appointment_id == appointment_id,
-            PaymentModel.payment_status == PaymentStatusEnum.APPROVED
+            PaymentModel.payment_status ==
+            PaymentStatusEnum.APPROVED
         )
     ).all()
 
-    return sum(int(payment.amount) for payment in payments)
+    return sum(
+        payment.amount
+        for payment in payments
+    )
 
+
+# ==========================================
+# VALIDAR CONFIRMACIÓN DE UNA CITA
+# ==========================================
+
+def validate_appointment_confirmation(
+    db: Session,
+    appointment: AppointmentModel,
+    total_paid: float
+):
+
+    # 1. Validar estado actual
+
+    if appointment.appointment_status != AppointmentStatus.PENDING:
+
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Solo se pueden confirmar citas pendientes"
+        )
+
+    # 2. Validar horario
+
+    if normalize_utc(appointment.start_time) <= datetime.now(timezone.utc):
+
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="No se puede confirmar una cita que ya comenzó"
+        )
+
+    # 3. Validar precio
+
+    if appointment.price <= 0:
+
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="La cita no tiene un precio válido"
+        )
+
+    # 4. Permitir confirmar citas completamente pagadas
+
+    if total_paid >= appointment.price:
+
+        return
+
+    # 5. Permitir confirmar citas presenciales
+    # con un pago en efectivo registrado
+
+    if appointment.modality == AppointmentModalityEnum.IN_PERSON:
+
+        cash_payment = db.exec(
+            select(PaymentModel).where(
+                PaymentModel.appointment_id ==
+                appointment.id_appointment,
+
+                PaymentModel.payment_method ==
+                MethodPaymentEnum.CASH,
+
+                PaymentModel.payment_status ==
+                PaymentStatusEnum.PENDING_IN_PERSON_PAYMENT
+            )
+        ).first()
+
+        if (
+            cash_payment
+            and cash_payment.amount > 0
+            and total_paid + cash_payment.amount ==
+            appointment.price
+        ):
+
+            return
+
+    # 6. Rechazar citas que no cumplen las condiciones
+
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail=(
+            "La cita debe estar completamente pagada "
+            "o tener un pago presencial en efectivo "
+            "registrado por el saldo pendiente"
+        )
+    )
 
 
 # ==========================================
@@ -442,13 +529,14 @@ def validate_appointment_update_permissions(
         }
 
     elif current_user.account_type == AccountTypeEnum.LAWYER:
-
+        
         allowed_fields = lawyer_fields
 
         allowed_statuses = {
+            AppointmentStatus.CONFIRMED,
             AppointmentStatus.CANCELLED,
             AppointmentStatus.CONCLUDED
-        }
+    }
 
     else:
 
@@ -919,23 +1007,78 @@ def update_appointment(
             )
         )
 
-    # 8. Validar que la cita no finalice antes de tiempo
+    # 8. Validar confirmación y finalización de citas
 
-    if (
-        new_status == AppointmentStatus.CONCLUDED
-        and appointment_db.appointment_status !=
-        AppointmentStatus.CONCLUDED
-    ):
+    if "appointment_status" in update_data:
 
-        if new_final > datetime.now(timezone.utc):
+        # CONFIRMAR CITA
 
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=(
-                    "No se puede finalizar una cita antes de que "
-                    "termine su horario programado"
-                )
+        if (
+            new_status == AppointmentStatus.CONFIRMED
+            and appointment_db.appointment_status !=
+            AppointmentStatus.CONFIRMED
+        ):
+
+            validate_appointment_confirmation(
+                db=db,
+                appointment=appointment_db,
+                total_paid=total_paid
             )
+
+        # FINALIZAR CITA
+
+        elif new_status == AppointmentStatus.CONCLUDED:
+
+            # Verificar estado actual
+
+            if appointment_db.appointment_status != AppointmentStatus.CONFIRMED:
+
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        "Solo se pueden finalizar "
+                        "citas confirmadas"
+                    )
+                )
+
+            # Verificar que terminó el horario
+
+            if new_final > datetime.now(timezone.utc):
+
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        "No se puede finalizar una cita antes de que "
+                        "termine su horario programado"
+                    )
+                )
+
+            # Verificar que está completamente pagada
+
+            if (
+                appointment_db.price <= 0
+                or total_paid < appointment_db.price
+            ):
+
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        "No se puede finalizar una cita "
+                        "que tiene un saldo pendiente"
+                    )
+                )
+
+            # Verificar que no existan pagos en proceso
+
+            if pending_payment:
+
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        "La cita tiene un pago pendiente "
+                        "o en proceso"
+                    )
+                )
 
     # 9. Identificar cambio de horario
 
