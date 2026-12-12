@@ -157,6 +157,18 @@ class AppointmentCreate(SQLModel):
 
     id_lawyer: int
 
+# Datos necesarios para contratar una cita y registrar su pago
+class AppointmentBookingCreate(AppointmentCreate):
+
+    payment_method: MethodPaymentEnum = Field(
+        description="Método de pago seleccionado por el cliente"
+    )
+
+    expected_price: int = Field(
+        gt=0,
+        description="Precio total mostrado al cliente antes de pagar"
+    )
+
 
 class ChatResponse(Chat):
     id_chat: int

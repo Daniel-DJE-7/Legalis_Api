@@ -34,7 +34,7 @@ from src.models.lawyer_schedule import (
 )
 
 from src.shemas.relationship import (
-    AppointmentCreate,
+    AppointmentBookingCreate,
     AppointmentResponseWithDetails,
     AppointmentUpdate,
     AppointmentClientResponse,
@@ -606,8 +606,9 @@ def get_list_of_all_appointments(
     ]
 
 
+
 # ==========================================
-# POST: CREAR CITA
+# POST: CONTRATAR CITA Y REGISTRAR PAGO
 # ==========================================
 
 @router.post(
@@ -616,125 +617,194 @@ def get_list_of_all_appointments(
     status_code=status.HTTP_201_CREATED
 )
 def create_appointment(
-    appointment: AppointmentCreate,
+    appointment: AppointmentBookingCreate,
     db: Session = Depends(get_db),
     current_user: UsersModel = Depends(require_client)
 ):
 
-    # 1. Obtener el ID del cliente autenticado
-
-    client_id = current_user.id
-
-    # 2. Comprobar cliente
-
-    client_db = db.get(
-        ClientModel,
-        client_id
-    )
-
-    if not client_db:
-
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="El cliente no existe"
-        )
-
-    # 3. Obtener y bloquear el abogado durante la reserva
-
-    lawyer_db = db.exec(
-        select(LawyersModel)
-        .where(
-            LawyersModel.id_lawyer == appointment.id_lawyer
-        )
-        .with_for_update()
-    ).first()
-
-    if not lawyer_db:
-
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="El abogado no existe"
-        )
-
-    # 4. Validar que el abogado esté activo
-
-    lawyer_user = db.get(
-        UsersModel,
-        appointment.id_lawyer
-    )
-
-    if not lawyer_user or not lawyer_user.is_active:
-
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="La cuenta del abogado está inactiva"
-        )
-
-    # 5. Impedir reservar con el perfil propio
-
-    if lawyer_user.id_account == current_user.id_account:
-
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No puedes reservar una cita contigo mismo"
-        )
-
-    # 6. Obtener tarifa actual
-
-    hourly_rate = validate_hourly_rate(
-        lawyer_db
-    )
-
-    # 7. Validar disponibilidad
-
-    start_utc = normalize_utc(
-        appointment.start_time
-    )
-
-    final_utc = validate_appointment_schedule(
-        db=db,
-        lawyer_id=appointment.id_lawyer,
-        start_time=start_utc,
-        duration_hours=appointment.duration_hours
-    )
-
-    # 8. Calcular precio
-
-    total_price = (
-        hourly_rate * appointment.duration_hours
-    )
-
-    # 9. Crear cita
-
-    appointment_db = AppointmentModel(
-        start_time=start_utc,
-        final_hour=final_utc,
-        duration_hours=appointment.duration_hours,
-        price=total_price,
-        booked_hourly_rate=hourly_rate,
-        modality=appointment.modality,
-        appointment_status=AppointmentStatus.PENDING,
-        id_lawyer=appointment.id_lawyer,
-        id_client=client_id
-    )
-
-    # 10. Guardar cambios
-
     try:
 
+        # 1. Obtener el cliente autenticado
+
+        client_id = current_user.id
+
+        client_db = db.get(
+            ClientModel,
+            client_id
+        )
+
+        if not client_db:
+
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="El cliente no existe"
+            )
+
+        # 2. Validar método de pago y modalidad
+
+        if (
+            appointment.payment_method == MethodPaymentEnum.CASH
+            and appointment.modality != AppointmentModalityEnum.IN_PERSON
+        ):
+
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "El pago en efectivo solamente está "
+                    "disponible para citas presenciales"
+                )
+            )
+
+        # 3. Impedir pagos con tarjeta hasta integrar Nuvei
+
+        if appointment.payment_method in {
+            MethodPaymentEnum.CREDIT_CARD,
+            MethodPaymentEnum.DEBIT_CARD
+        }:
+
+            raise HTTPException(
+                status_code=status.HTTP_501_NOT_IMPLEMENTED,
+                detail=(
+                    "Los pagos con tarjeta todavía "
+                    "no están disponibles"
+                )
+            )
+
+        # 4. Obtener y bloquear el abogado durante la contratación
+
+        lawyer_db = db.exec(
+            select(LawyersModel)
+            .where(
+                LawyersModel.id_lawyer == appointment.id_lawyer
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).first()
+
+        if not lawyer_db:
+
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="El abogado no existe"
+            )
+
+        # 5. Validar que el abogado esté activo
+
+        lawyer_user = db.get(
+            UsersModel,
+            appointment.id_lawyer
+        )
+
+        if not lawyer_user or not lawyer_user.is_active:
+
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="La cuenta del abogado está inactiva"
+            )
+
+        # 6. Impedir contratar el perfil propio
+
+        if lawyer_user.id_account == current_user.id_account:
+
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No puedes reservar una cita contigo mismo"
+            )
+
+        # 7. Obtener la tarifa actual del abogado
+
+        hourly_rate = validate_hourly_rate(
+            lawyer_db
+        )
+
+        # 8. Calcular el precio real de la cita
+
+        total_price = (
+            hourly_rate * appointment.duration_hours
+        )
+
+        # 9. Comprobar que el precio no haya cambiado
+
+        if appointment.expected_price != total_price:
+
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "El precio de la cita ha cambiado. "
+                    "Consulta nuevamente la tarifa del abogado"
+                )
+            )
+
+        # 10. Validar nuevamente la disponibilidad
+
+        start_utc = normalize_utc(
+            appointment.start_time
+        )
+
+        final_utc = validate_appointment_schedule(
+            db=db,
+            lawyer_id=appointment.id_lawyer,
+            start_time=start_utc,
+            duration_hours=appointment.duration_hours
+        )
+
+        # 11. Crear la cita sin confirmar la transacción
+
+        appointment_db = AppointmentModel(
+            start_time=start_utc,
+            final_hour=final_utc,
+            duration_hours=appointment.duration_hours,
+            price=total_price,
+            booked_hourly_rate=hourly_rate,
+            modality=appointment.modality,
+            appointment_status=AppointmentStatus.PENDING,
+            id_lawyer=appointment.id_lawyer,
+            id_client=client_id
+        )
+
         db.add(appointment_db)
+
+        # Obtener el ID de la cita sin ejecutar commit
+
+        db.flush()
+
+        # 12. Crear el pago presencial asociado a la cita
+
+        payment_db = PaymentModel(
+            payment_method=MethodPaymentEnum.CASH,
+            date=datetime.now(timezone.utc),
+            amount=total_price,
+            token=None,
+            nuvei_reference=None,
+            payment_status=(
+                PaymentStatusEnum.PENDING_IN_PERSON_PAYMENT
+            ),
+            appointment_id=appointment_db.id_appointment
+        )
+
+        db.add(payment_db)
+
+        db.flush()
+
+        # 13. Construir y validar la respuesta completa
+
+        response = AppointmentResponseWithDetails.model_validate(
+            build_appointment_response(appointment_db)
+        )
+
+        # 14. Guardar la cita y el pago en una única transacción
+
         db.commit()
-        db.refresh(appointment_db)
+
+        return response
 
     except Exception:
 
+        # Si ocurre un error, revertir tanto la cita como el pago
+
         db.rollback()
+
         raise
-
-    return build_appointment_response(
-        appointment_db
-    )
-
 
 # ==========================================
 # PATCH: ACTUALIZAR O REAGENDAR CITA
